@@ -151,7 +151,7 @@ async function replyOnCase(caseNumber, message) {
   const doCall = () =>
     httpRequestJson('POST', `${SPRINKLR_BASE_URL}/api/v2/publishing/reply-on-case/${caseNumber}`, {
       headers: {
-        Authorization: tokenStore.accessToken,
+        Authorization: `Bearer ${tokenStore.accessToken}`,
         Key: SPRINKLR_API_KEY,
       },
       body: { message, channelType: REPLY_CHANNEL_TYPE },
