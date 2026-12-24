@@ -154,7 +154,14 @@ async function replyOnCase(caseNumber, message) {
         Authorization: `Bearer ${tokenStore.accessToken}`,
         Key: SPRINKLR_API_KEY,
       },
-      body: { message, channelType: REPLY_CHANNEL_TYPE },
+      // Sprinklr's Message schema (seen first-hand in our own webhook payloads)
+      // nests text under content: { text, isRichText }. Trying that shape here
+      // instead of a flat "message" string field - the earlier flat shape got
+      // a 400 "Invalid request/response" with no field-level detail.
+      body: {
+        content: { text: message, isRichText: false },
+        channelType: REPLY_CHANNEL_TYPE,
+      },
     });
 
   let resp = await doCall();
