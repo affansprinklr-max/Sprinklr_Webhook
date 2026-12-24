@@ -1,0 +1,15 @@
+{
+  "name": "sprinklr-webhook-receiver",
+  "version": "1.0.0",
+  "description": "Minimal receiver for Sprinklr Live Chat webhooks (Case Created, Case Updated, Message Received) - for testing in a Sprinklr partner playground",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
