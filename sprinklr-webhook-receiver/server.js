@@ -256,6 +256,14 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     payload,
   });
 
+  // Also print to the Render log stream (visible without the /logs admin key),
+  // so basic activity is visible even if the in-memory ring buffer is unreachable.
+  console.log(
+    `[webhook] type=${payload.type} eventId=${eventId} dup=${!!alreadySeen} ` +
+      `brandPost=${payload.payload && payload.payload.brandPost} ` +
+      `caseNumber=${payload.payload && payload.payload.associatedCaseNumber}`
+  );
+
   // --- Bot-to-agent handover relay --------------------------------------
   // Only react to genuine inbound customer messages, not our own bot replies
   // (those come back through the same webhook as brandPost: true) and not
@@ -265,6 +273,7 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     const isCustomerMessage = msg.brandPost === false;
     const caseNumber = msg.associatedCaseNumber;
     if (isCustomerMessage && caseNumber) {
+      console.log(`[webhook] relay triggered for case ${caseNumber}`);
       replyOnCase(caseNumber, BOT_REPLY_TEXT)
         .then((result) => {
           recordEvent({
@@ -273,6 +282,7 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
             caseNumber,
             result,
           });
+          console.log(`[bot_reply_attempt] case=${caseNumber} result=${JSON.stringify(result)}`);
         })
         .catch((err) => {
           recordEvent({
@@ -281,6 +291,7 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
             caseNumber,
             error: err.message,
           });
+          console.log(`[bot_reply_error] case=${caseNumber} error=${err.message}`);
         });
     }
   }
