@@ -1,5 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
+const https = require('https');
+const { URL } = require('url');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -10,6 +12,35 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || '';
 
 // Optional: protect the /logs viewer with a simple key, e.g. /logs?key=something
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
+
+// --- Sprinklr Case API (bot reply-back) config ---------------------------
+// Set all of these as Render env vars. Get them from your API Application
+// on developer.sprinklr.com:
+//   SPRINKLR_BASE_URL      - the API base host shown on your App page
+//                            (e.g. https://prod2.sprinklr.com) - confirm the
+//                            exact value from the portal, don't guess it.
+//   SPRINKLR_API_KEY       - "API Key" (used as OAuth client id)
+//   SPRINKLR_API_SECRET    - "Secret" (used as OAuth client secret)
+//   SPRINKLR_ACCESS_TOKEN  - access token you already generated in the portal
+//   SPRINKLR_REFRESH_TOKEN - refresh token you already generated in the portal
+//   BOT_REPLY_TEXT         - optional, canned reply text (has a default below)
+//   REPLY_CHANNEL_TYPE     - optional, defaults to SPRINKLR_LIVE_CHAT
+const SPRINKLR_BASE_URL = (process.env.SPRINKLR_BASE_URL || '').replace(/\/+$/, '');
+const SPRINKLR_API_KEY = process.env.SPRINKLR_API_KEY || '';
+const SPRINKLR_API_SECRET = process.env.SPRINKLR_API_SECRET || '';
+const BOT_REPLY_TEXT =
+  process.env.BOT_REPLY_TEXT || "Thanks for your message - this is an automated test reply from the webhook relay.";
+const REPLY_CHANNEL_TYPE = process.env.REPLY_CHANNEL_TYPE || 'SPRINKLR_LIVE_CHAT';
+
+// Token is kept in memory, seeded from env vars at boot. Updated in place if
+// a refresh succeeds. Lost on restart/redeploy - that's fine for testing;
+// just re-set the env vars if that happens before you've wired persistence.
+const tokenStore = {
+  accessToken: process.env.SPRINKLR_ACCESS_TOKEN || '',
+  refreshToken: process.env.SPRINKLR_REFRESH_TOKEN || '',
+  lastRefreshAt: null,
+  lastRefreshError: null,
+};
 
 // In-memory ring buffer of the last N events, just so you can see what Sprinklr is sending
 // without digging through Render's log viewer. Resets on every deploy/restart - that's fine for testing.
@@ -35,6 +66,105 @@ function verifySignature(rawBody, signatureHeader) {
   return { checked: true, valid };
 }
 
+// --- tiny https JSON request helper (no extra deps) -----------------------
+function httpRequestJson(method, urlStr, { headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const bodyStr = body ? (typeof body === 'string' ? body : JSON.stringify(body)) : null;
+    const req = https.request(
+      {
+        method,
+        hostname: u.hostname,
+        path: u.pathname + u.search,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(bodyStr ? { 'Content-Length': Buffer.byteLength(bodyStr) } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => {
+          let parsed = null;
+          try {
+            parsed = data ? JSON.parse(data) : null;
+          } catch (e) {
+            parsed = { _unparsed: data };
+          }
+          resolve({ status: res.statusCode, body: parsed });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
+// Best-guess refresh endpoint/format, per Sprinklr's documented pattern
+// (POST /oauth/token with client credentials + refresh_token grant).
+// NOT yet confirmed against this tenant - if this 404s/400s, check the
+// exact path/params on developer.sprinklr.com for this API Application
+// and adjust SPRINKLR_TOKEN_REFRESH_PATH below.
+const REFRESH_PATH = process.env.SPRINKLR_TOKEN_REFRESH_PATH || '/api/oauth/token/refresh';
+
+async function refreshAccessToken() {
+  if (!SPRINKLR_BASE_URL || !SPRINKLR_API_KEY || !SPRINKLR_API_SECRET || !tokenStore.refreshToken) {
+    tokenStore.lastRefreshError = 'Missing base URL, API key/secret, or refresh token - cannot refresh.';
+    return false;
+  }
+  try {
+    const resp = await httpRequestJson('POST', `${SPRINKLR_BASE_URL}${REFRESH_PATH}`, {
+      body: {
+        client_id: SPRINKLR_API_KEY,
+        client_secret: SPRINKLR_API_SECRET,
+        refresh_token: tokenStore.refreshToken,
+        grant_type: 'refresh_token',
+      },
+    });
+    const newAccess = resp.body && (resp.body.access_token || resp.body.accessToken);
+    if (resp.status >= 200 && resp.status < 300 && newAccess) {
+      tokenStore.accessToken = newAccess;
+      if (resp.body.refresh_token || resp.body.refreshToken) {
+        tokenStore.refreshToken = resp.body.refresh_token || resp.body.refreshToken;
+      }
+      tokenStore.lastRefreshAt = new Date().toISOString();
+      tokenStore.lastRefreshError = null;
+      return true;
+    }
+    tokenStore.lastRefreshError = `refresh failed: ${resp.status} ${JSON.stringify(resp.body)}`;
+    return false;
+  } catch (e) {
+    tokenStore.lastRefreshError = `refresh request error: ${e.message}`;
+    return false;
+  }
+}
+
+// Reply to an existing case by case number (bot-to-agent handover step).
+// Uses v2 publishing per Sprinklr's documented fallback for live chat/WhatsApp.
+async function replyOnCase(caseNumber, message) {
+  if (!SPRINKLR_BASE_URL || !SPRINKLR_API_KEY || !tokenStore.accessToken) {
+    return { skipped: true, reason: 'Sprinklr API not configured (base URL / API key / access token missing)' };
+  }
+
+  const doCall = () =>
+    httpRequestJson('POST', `${SPRINKLR_BASE_URL}/api/v2/publishing/reply-on-case/${caseNumber}`, {
+      headers: {
+        Authorization: tokenStore.accessToken,
+        Key: SPRINKLR_API_KEY,
+      },
+      body: { message, channelType: REPLY_CHANNEL_TYPE },
+    });
+
+  let resp = await doCall();
+  if (resp.status === 401) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) resp = await doCall();
+  }
+  return resp;
+}
+
 app.get('/', (req, res) => {
   res.send('Sprinklr webhook receiver is up. POST events to /webhook, view them at /logs');
 });
@@ -44,6 +174,21 @@ app.get('/logs', (req, res) => {
     return res.status(401).send('Missing or wrong ?key=');
   }
   res.json({ count: recentEvents.length, events: recentEvents });
+});
+
+// Quick visibility into token state without dumping the actual token values.
+app.get('/sprinklr-status', (req, res) => {
+  if (ADMIN_KEY && req.query.key !== ADMIN_KEY) {
+    return res.status(401).send('Missing or wrong ?key=');
+  }
+  res.json({
+    configured: !!(SPRINKLR_BASE_URL && SPRINKLR_API_KEY && SPRINKLR_API_SECRET && tokenStore.accessToken),
+    baseUrl: SPRINKLR_BASE_URL || null,
+    hasAccessToken: !!tokenStore.accessToken,
+    hasRefreshToken: !!tokenStore.refreshToken,
+    lastRefreshAt: tokenStore.lastRefreshAt,
+    lastRefreshError: tokenStore.lastRefreshError,
+  });
 });
 
 // express.raw so we can verify the signature against the exact bytes Sprinklr sent.
@@ -103,6 +248,35 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     // Keep the fields you actually care about while testing; trim later once you know what you need.
     payload,
   });
+
+  // --- Bot-to-agent handover relay --------------------------------------
+  // Only react to genuine inbound customer messages, not our own bot replies
+  // (those come back through the same webhook as brandPost: true) and not
+  // duplicates/already-processed events.
+  if (!alreadySeen && payload.type === 'message.created') {
+    const msg = payload.payload || {};
+    const isCustomerMessage = msg.brandPost === false;
+    const caseNumber = msg.associatedCaseNumber;
+    if (isCustomerMessage && caseNumber) {
+      replyOnCase(caseNumber, BOT_REPLY_TEXT)
+        .then((result) => {
+          recordEvent({
+            at: new Date().toISOString(),
+            kind: 'bot_reply_attempt',
+            caseNumber,
+            result,
+          });
+        })
+        .catch((err) => {
+          recordEvent({
+            at: new Date().toISOString(),
+            kind: 'bot_reply_error',
+            caseNumber,
+            error: err.message,
+          });
+        });
+    }
+  }
 });
 
 app.listen(PORT, () => {
