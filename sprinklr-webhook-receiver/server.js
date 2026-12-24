@@ -274,6 +274,17 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     const caseNumber = msg.associatedCaseNumber;
     if (isCustomerMessage && caseNumber) {
       console.log(`[webhook] relay triggered for case ${caseNumber}`);
+      // Temporary: dump the message's own identifying fields so we can see
+      // what Sprinklr calls the message id / account id - the reply-on-case
+      // endpoint is now returning "Reply is not supported on the selected
+      // message", which suggests we may need to target a specific message
+      // (inReplyToMessageId) rather than just the case number.
+      console.log(
+        `[webhook] msg fields: id=${msg.id} messageId=${msg.messageId} ` +
+          `universalMessageId=${msg.universalMessageId} accountId=${msg.accountId} ` +
+          `channelId=${msg.channelId} snType=${msg.snType} channelType=${msg.channelType} ` +
+          `keys=${Object.keys(msg).join(',')}`
+      );
       replyOnCase(caseNumber, BOT_REPLY_TEXT)
         .then((result) => {
           recordEvent({
