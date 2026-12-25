@@ -56,6 +56,24 @@ const MAX_EVENTS = 100;
 const recentEvents = [];
 const processedIds = new Set();
 
+// Maps caseNumber -> the case's internal Sprinklr id ("id" field on
+// case.create/case.update payloads). Needed because the Case Update API
+// (PUT /api/v3/case) takes the internal id, not the human-facing caseNumber,
+// and message.created events only carry the caseNumber. Populated as we see
+// case.create/case.update events for a case; cleared opportunistically like
+// processedIds so it doesn't grow forever.
+const caseIdByNumber = new Map();
+
+// Phrases that, when a CUSTOMER sends them, mean "I'm done" - used to
+// distinguish a customer-initiated closure from an agent closing the case
+// from the Care Console. Deliberately simple/substring-based; this is a test
+// harness, not NLU.
+const CLOSING_PHRASE_REGEX =
+  /\b(bye|goodbye|good bye|that'?s all|that'?ll be all|thats all|no more questions|nothing else|end chat|close chat|close this chat|that is all|thank you|thanks|thankyou)\b/i;
+const CUSTOMER_CLOSE_REPLY_TEXT =
+  process.env.CUSTOMER_CLOSE_REPLY_TEXT ||
+  "Thanks for chatting with us today! I'm closing this conversation now - have a great day.";
+
 function recordEvent(entry) {
   recentEvents.unshift(entry);
   if (recentEvents.length > MAX_EVENTS) recentEvents.pop();
@@ -223,6 +241,48 @@ async function replyOnCase(caseNumber, message, inReplyToMessageId, accountId, r
   return resp;
 }
 
+// Close a case via the Case Update API (PUT /api/v3/case), used when the
+// CUSTOMER signals in the chat that they're done (see CLOSING_PHRASE_REGEX).
+// This is the customer-initiated counterpart to an agent closing the case
+// from the Care Console status pill: the case ends up "Closed" either way,
+// but here the close is triggered by the bot reacting to the customer's own
+// words, not by an agent action - that's the distinguishing proof point.
+//
+// Requires the case's internal `id` (not caseNumber) - see caseIdByNumber.
+async function closeCase(caseId, caseNumber, reason) {
+  if (!SPRINKLR_BASE_URL || !SPRINKLR_API_KEY || !tokenStore.accessToken) {
+    return { skipped: true, reason: 'Sprinklr API not configured (base URL / API key / access token missing)' };
+  }
+  if (!caseId) {
+    return { skipped: true, reason: `No internal case id cached yet for caseNumber=${caseNumber} - can't call Case Update API.` };
+  }
+
+  const v3Base = SPRINKLR_BASE_URL.replace('api2.sprinklr.com', 'api3.sprinklr.com');
+
+  const doCall = () =>
+    httpRequestJson('PUT', `${v3Base}/api/v3/case`, {
+      headers: {
+        Authorization: `Bearer ${tokenStore.accessToken}`,
+        Key: SPRINKLR_API_KEY,
+      },
+      body: {
+        id: caseId,
+        status: 'Closed',
+        // Not a real Sprinklr field - purely so our own /logs + Render log
+        // trace shows WHY this particular close call was made, for the
+        // proof document. Harmless if Sprinklr ignores/rejects unknown keys.
+        _testCloseReason: reason,
+      },
+    });
+
+  let resp = await doCall();
+  if (resp.status === 401) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) resp = await doCall();
+  }
+  return resp;
+}
+
 app.get('/', (req, res) => {
   res.send('Sprinklr webhook receiver is up. POST events to /webhook, view them at /logs');
 });
@@ -330,11 +390,13 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
       );
     } else if (payload.type === 'case.create') {
       console.log(`[proof:case.create] raw=${JSON.stringify(p).slice(0, 2000)}`);
+      if (p.caseNumber && p.id) caseIdByNumber.set(String(p.caseNumber), p.id);
     } else if (payload.type === 'case.update') {
       // Dumping the full case.update payload (trimmed) so we can see exactly
       // which field carries status (Open/Closed/etc) once an agent closes a
       // case - we haven't captured this shape yet.
       console.log(`[proof:case.update] raw=${JSON.stringify(p).slice(0, 2000)}`);
+      if (p.caseNumber && p.id) caseIdByNumber.set(String(p.caseNumber), p.id);
     }
   }
 
@@ -348,9 +410,14 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     const caseNumber = msg.associatedCaseNumber;
     if (isCustomerMessage && caseNumber) {
       const recipientChannelId = msg.senderProfile && msg.senderProfile.channelId;
+      const customerText = (msg.content && msg.content.text) || '';
+      const isClosingMessage = CLOSING_PHRASE_REGEX.test(customerText);
+      const replyText = isClosingMessage ? CUSTOMER_CLOSE_REPLY_TEXT : BOT_REPLY_TEXT;
+
       console.log(
         `[webhook] relay triggered for case ${caseNumber}, messageId=${msg.messageId}, ` +
-          `channelMessageId=${msg.channelMessageId}, accountId=${msg.sourceId}, recipientChannelId=${recipientChannelId}`
+          `channelMessageId=${msg.channelMessageId}, accountId=${msg.sourceId}, recipientChannelId=${recipientChannelId}, ` +
+          `isClosingMessage=${isClosingMessage}`
       );
       // v3 publish/message rejected the bare channelMessageId with "Unable to
       // extract data from message id" - trying the full composite messageId
@@ -358,15 +425,45 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
       // since that's Sprinklr's own documented identifier for a message and
       // the v3 endpoint may need the extra context encoded in it to resolve
       // the conversation/thread.
-      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.messageId, msg.sourceId, recipientChannelId)
+      replyOnCase(caseNumber, replyText, msg.messageId, msg.sourceId, recipientChannelId)
         .then((result) => {
           recordEvent({
             at: new Date().toISOString(),
             kind: 'bot_reply_attempt',
             caseNumber,
+            isClosingMessage,
             result,
           });
           console.log(`[bot_reply_attempt] case=${caseNumber} result=${JSON.stringify(result)}`);
+
+          // Customer said something like "bye"/"that's all, thanks" -> the
+          // BOT closes the case on the customer's behalf. This is the
+          // customer-initiated closure path (Scenario B), distinct from an
+          // agent closing the case from the Care Console (Scenario A).
+          if (isClosingMessage) {
+            const caseId = caseIdByNumber.get(String(caseNumber));
+            console.log(`[proof:customer_close_triggered] case=${caseNumber} text=${JSON.stringify(customerText)} cachedCaseId=${caseId || null}`);
+            closeCase(caseId, caseNumber, 'customer_closing_phrase_detected')
+              .then((closeResult) => {
+                recordEvent({
+                  at: new Date().toISOString(),
+                  kind: 'customer_close_attempt',
+                  caseNumber,
+                  triggerText: customerText,
+                  result: closeResult,
+                });
+                console.log(`[proof:customer_close_attempt] case=${caseNumber} result=${JSON.stringify(closeResult)}`);
+              })
+              .catch((err) => {
+                recordEvent({
+                  at: new Date().toISOString(),
+                  kind: 'customer_close_error',
+                  caseNumber,
+                  error: err.message,
+                });
+                console.log(`[proof:customer_close_error] case=${caseNumber} error=${err.message}`);
+              });
+          }
         })
         .catch((err) => {
           recordEvent({
