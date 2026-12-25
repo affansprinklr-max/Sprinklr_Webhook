@@ -258,9 +258,15 @@ async function closeCase(caseId, caseNumber, reason) {
   }
 
   const v3Base = SPRINKLR_BASE_URL.replace('api2.sprinklr.com', 'api3.sprinklr.com');
+  // First attempt returned: "Valid query params must be provided for case
+  // retrieval. Provide one from: 'id' or 'caseNumber' along with any
+  // additional required param as per documentation." - so the identifier
+  // has to be a QUERY PARAM on the PUT, not just a body field. Sending both
+  // (query param for retrieval + body field for the update itself).
+  const url = `${v3Base}/api/v3/case?id=${encodeURIComponent(caseId)}`;
 
   const doCall = () =>
-    httpRequestJson('PUT', `${v3Base}/api/v3/case`, {
+    httpRequestJson('PUT', url, {
       headers: {
         Authorization: `Bearer ${tokenStore.accessToken}`,
         Key: SPRINKLR_API_KEY,
@@ -271,7 +277,7 @@ async function closeCase(caseId, caseNumber, reason) {
       },
     });
 
-  console.log(`[proof:customer_close_request] caseNumber=${caseNumber} caseId=${caseId} reason=${reason} body=${JSON.stringify({ id: caseId, status: 'Closed' })}`);
+  console.log(`[proof:customer_close_request] caseNumber=${caseNumber} caseId=${caseId} reason=${reason} url=${url} body=${JSON.stringify({ id: caseId, status: 'Closed' })}`);
 
   let resp = await doCall();
   if (resp.status === 401) {
