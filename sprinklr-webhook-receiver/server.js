@@ -268,12 +268,10 @@ async function closeCase(caseId, caseNumber, reason) {
       body: {
         id: caseId,
         status: 'Closed',
-        // Not a real Sprinklr field - purely so our own /logs + Render log
-        // trace shows WHY this particular close call was made, for the
-        // proof document. Harmless if Sprinklr ignores/rejects unknown keys.
-        _testCloseReason: reason,
       },
     });
+
+  console.log(`[proof:customer_close_request] caseNumber=${caseNumber} caseId=${caseId} reason=${reason} body=${JSON.stringify({ id: caseId, status: 'Closed' })}`);
 
   let resp = await doCall();
   if (resp.status === 401) {
