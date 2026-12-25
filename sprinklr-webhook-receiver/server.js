@@ -278,6 +278,16 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     const caseNumber = msg.associatedCaseNumber;
     if (isCustomerMessage && caseNumber) {
       console.log(`[webhook] relay triggered for case ${caseNumber}, inReplyTo=${msg.messageId}`);
+      // Full dump - inReplyToMessageId alone didn't fix the "Reply is not
+      // supported on the selected message" error, so print everything about
+      // the message (minus its text) to find the field(s) we're missing.
+      console.log(
+        `[webhook] full msg: ${JSON.stringify({
+          ...msg,
+          content: undefined, // skip the actual message text
+          textEntities: undefined,
+        })}`
+      );
       replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.messageId)
         .then((result) => {
           recordEvent({
