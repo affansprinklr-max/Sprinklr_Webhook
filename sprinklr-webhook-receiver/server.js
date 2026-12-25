@@ -172,9 +172,13 @@ async function refreshAccessToken() {
 //                                     (Publishing > Campaigns in the
 //                                     platform, or ask your CSM where
 //                                     Campaigns are managed for this tenant).
-//   inReplyToMessageId              - the customer's own message id
-//                                     (channelMessageId, NOT the longer
-//                                     composite "messageId" field)
+//   inReplyToMessageId              - the customer's own message id. Tried
+//                                     channelMessageId alone first - v3
+//                                     rejected it with "Unable to extract
+//                                     data from message id", so now passing
+//                                     the full composite "messageId" field
+//                                     instead (ACCOUNT_<sourceId>_<time>_
+//                                     <channelType>_<queue>_<channelMessageId>).
 //   toProfile.channelType           - SPRINKLR_LIVE_CHAT
 //   toProfile.channelId             - the RECIPIENT's channel id: the
 //                                     customer's own senderProfile.channelId
@@ -322,10 +326,16 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     if (isCustomerMessage && caseNumber) {
       const recipientChannelId = msg.senderProfile && msg.senderProfile.channelId;
       console.log(
-        `[webhook] relay triggered for case ${caseNumber}, channelMessageId=${msg.channelMessageId}, ` +
-          `accountId=${msg.sourceId}, recipientChannelId=${recipientChannelId}`
+        `[webhook] relay triggered for case ${caseNumber}, messageId=${msg.messageId}, ` +
+          `channelMessageId=${msg.channelMessageId}, accountId=${msg.sourceId}, recipientChannelId=${recipientChannelId}`
       );
-      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.channelMessageId, msg.sourceId, recipientChannelId)
+      // v3 publish/message rejected the bare channelMessageId with "Unable to
+      // extract data from message id" - trying the full composite messageId
+      // instead (ACCOUNT_<sourceId>_<time>_<channelType>_<queue>_<channelMessageId>),
+      // since that's Sprinklr's own documented identifier for a message and
+      // the v3 endpoint may need the extra context encoded in it to resolve
+      // the conversation/thread.
+      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.messageId, msg.sourceId, recipientChannelId)
         .then((result) => {
           recordEvent({
             at: new Date().toISOString(),
