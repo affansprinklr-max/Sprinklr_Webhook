@@ -315,6 +315,29 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
       `caseNumber=${payload.payload && payload.payload.associatedCaseNumber}`
   );
 
+  // --- Proof-of-data logging (end-to-end verification round) -------------
+  // Full-ish payload dump so we can SEE the actual data Sprinklr sends on
+  // each event type, not just a one-line summary. Truncated so one huge
+  // event doesn't blow out the Render log line.
+  if (!alreadySeen) {
+    const p = payload.payload || {};
+    if (payload.type === 'message.created') {
+      console.log(
+        `[proof:message] case=${p.associatedCaseNumber} brandPost=${p.brandPost} ` +
+          `from=${p.senderProfile && p.senderProfile.channelId} ` +
+          `text=${JSON.stringify((p.content && p.content.text) || null)} ` +
+          `created=${p.createdTime}`
+      );
+    } else if (payload.type === 'case.create') {
+      console.log(`[proof:case.create] raw=${JSON.stringify(p).slice(0, 2000)}`);
+    } else if (payload.type === 'case.update') {
+      // Dumping the full case.update payload (trimmed) so we can see exactly
+      // which field carries status (Open/Closed/etc) once an agent closes a
+      // case - we haven't captured this shape yet.
+      console.log(`[proof:case.update] raw=${JSON.stringify(p).slice(0, 2000)}`);
+    }
+  }
+
   // --- Bot-to-agent handover relay --------------------------------------
   // Only react to genuine inbound customer messages, not our own bot replies
   // (those come back through the same webhook as brandPost: true) and not
