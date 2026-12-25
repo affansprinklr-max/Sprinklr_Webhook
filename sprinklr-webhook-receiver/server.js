@@ -31,6 +31,14 @@ const SPRINKLR_API_SECRET = process.env.SPRINKLR_API_SECRET || '';
 const BOT_REPLY_TEXT =
   process.env.BOT_REPLY_TEXT || "Thanks for your message - this is an automated test reply from the webhook relay.";
 const REPLY_CHANNEL_TYPE = process.env.REPLY_CHANNEL_TYPE || 'SPRINKLR_LIVE_CHAT';
+// REQUIRED for v3 publish/message on Live Chat, per Sprinklr's own developer
+// guide (publishing-template-api-v3-developer-guide): taxonomy.campaignId is
+// a required field - "Campaign identifier to associate the message". This is
+// NOT something we can derive from the webhook payload; it has to be an
+// actual Campaign that exists in this Sprinklr account (Publishing >
+// Campaigns, or wherever Campaigns are managed for this tenant). Set it here
+// once you have it.
+const SPRINKLR_CAMPAIGN_ID = process.env.SPRINKLR_CAMPAIGN_ID || '';
 
 // Token is kept in memory, seeded from env vars at boot. Updated in place if
 // a refresh succeeds. Lost on restart/redeploy - that's fine for testing;
@@ -141,33 +149,65 @@ async function refreshAccessToken() {
   }
 }
 
-// Reply to an existing case by case number (bot-to-agent handover step).
-// Uses v2 publishing per Sprinklr's documented fallback for live chat/WhatsApp.
-async function replyOnCase(caseNumber, message, inReplyToMessageId, accountId) {
+// Reply to a case by posting a message back on the Live Chat channel.
+//
+// SWITCHED from v2 reply-on-case to v3 publish/message: v2 gave the same
+// "Reply is not supported on the selected message" error across every body
+// shape we tried (flat message / content.text / +inReplyToMessageId /
+// +accountId), which turned out to be because v2 reply-on-case simply isn't
+// the right endpoint here. Sprinklr's own developer guide
+// (publishing-template-api-v3-developer-guide) confirms v3 publish/message
+// has a Live-Chat-specific mode: "This API enhancement strictly works for
+// channelType: SPRINKLR_LIVE_CHAT" - this is the documented, correct
+// endpoint for this exact use case.
+//
+// Required fields per that guide for Live Chat:
+//   accountId                      - our account/channel id (sourceId from the webhook payload)
+//   content.text                   - the reply text
+//   taxonomy.campaignId            - REQUIRED. A real Campaign must already
+//                                     exist in this Sprinklr account; this
+//                                     is NOT something we can derive from
+//                                     the webhook payload. Set
+//                                     SPRINKLR_CAMPAIGN_ID once you have one
+//                                     (Publishing > Campaigns in the
+//                                     platform, or ask your CSM where
+//                                     Campaigns are managed for this tenant).
+//   inReplyToMessageId              - the customer's own message id
+//                                     (channelMessageId, NOT the longer
+//                                     composite "messageId" field)
+//   toProfile.channelType           - SPRINKLR_LIVE_CHAT
+//   toProfile.channelId             - the RECIPIENT's channel id: the
+//                                     customer's own senderProfile.channelId
+//                                     from the webhook payload (NOT our own
+//                                     Live Chat Application's channelId)
+async function replyOnCase(caseNumber, message, inReplyToMessageId, accountId, recipientChannelId) {
   if (!SPRINKLR_BASE_URL || !SPRINKLR_API_KEY || !tokenStore.accessToken) {
     return { skipped: true, reason: 'Sprinklr API not configured (base URL / API key / access token missing)' };
   }
+  if (!SPRINKLR_CAMPAIGN_ID) {
+    return {
+      skipped: true,
+      reason: 'SPRINKLR_CAMPAIGN_ID is not set - taxonomy.campaignId is required by Sprinklr for this call and cannot be guessed. See the comment above replyOnCase().',
+    };
+  }
+
+  const v3Base = SPRINKLR_BASE_URL.replace('api2.sprinklr.com', 'api3.sprinklr.com');
 
   const doCall = () =>
-    httpRequestJson('POST', `${SPRINKLR_BASE_URL}/api/v2/publishing/reply-on-case/${caseNumber}`, {
+    httpRequestJson('POST', `${v3Base}/api/v3/publishing/message`, {
       headers: {
         Authorization: `Bearer ${tokenStore.accessToken}`,
         Key: SPRINKLR_API_KEY,
       },
-      // Sprinklr's Message schema (seen first-hand in our own webhook payloads)
-      // nests text under content: { text, isRichText }. "Reply is not
-      // supported on the selected message" persisted even with the full
-      // composite messageId as inReplyToMessageId - the full message dump
-      // shows Sprinklr's *native* message id on the channel is actually
-      // channelMessageId (messageId is a derived/display id:
-      // ACCOUNT_<sourceId>_<time>_<channelType>_..._<channelMessageId>).
-      // Trying channelMessageId instead, plus accountId (sourceId from the
-      // payload), since the v3 publish/message guide wants both.
       body: {
-        content: { text: message, isRichText: false },
-        channelType: REPLY_CHANNEL_TYPE,
+        accountId,
+        content: { text: message },
+        taxonomy: { campaignId: SPRINKLR_CAMPAIGN_ID },
         ...(inReplyToMessageId ? { inReplyToMessageId } : {}),
-        ...(accountId ? { accountId } : {}),
+        toProfile: {
+          channelType: REPLY_CHANNEL_TYPE,
+          ...(recipientChannelId ? { channelId: recipientChannelId } : {}),
+        },
       },
     });
 
@@ -176,38 +216,6 @@ async function replyOnCase(caseNumber, message, inReplyToMessageId, accountId) {
     const refreshed = await refreshAccessToken();
     if (refreshed) resp = await doCall();
   }
-
-  // v2 reply-on-case has now given the exact same "Reply is not supported on
-  // the selected message" error across three different body shapes
-  // (flat message / content.text / +inReplyToMessageId+accountId) - that
-  // byte-for-byte repeat suggests v2 isn't reading these fields for this
-  // channel at all. Falling back to the v3 publish/message endpoint, which
-  // Sprinklr's own guide documents with inReplyToMessageId + accountId +
-  // toProfile.channelType, as a second, independent attempt so we get a
-  // DIFFERENT data point rather than the same guess repeated.
-  const sameSelectedMessageError =
-    resp.status === 400 &&
-    resp.body &&
-    Array.isArray(resp.body.errors) &&
-    resp.body.errors.some((e) => /not supported on the selected message/i.test(e.message || ''));
-
-  if (sameSelectedMessageError && inReplyToMessageId && accountId) {
-    const v3Base = SPRINKLR_BASE_URL.replace('api2.sprinklr.com', 'api3.sprinklr.com');
-    const v3Resp = await httpRequestJson('POST', `${v3Base}/api/v3/publishing/message`, {
-      headers: {
-        Authorization: `Bearer ${tokenStore.accessToken}`,
-        Key: SPRINKLR_API_KEY,
-      },
-      body: {
-        accountId,
-        inReplyToMessageId,
-        toProfile: { channelType: REPLY_CHANNEL_TYPE },
-        content: { text: message, isRichText: false },
-      },
-    });
-    return { v2: resp, v3Fallback: v3Resp };
-  }
-
   return resp;
 }
 
@@ -312,10 +320,12 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     const isCustomerMessage = msg.brandPost === false;
     const caseNumber = msg.associatedCaseNumber;
     if (isCustomerMessage && caseNumber) {
+      const recipientChannelId = msg.senderProfile && msg.senderProfile.channelId;
       console.log(
-        `[webhook] relay triggered for case ${caseNumber}, channelMessageId=${msg.channelMessageId}, accountId=${msg.sourceId}`
+        `[webhook] relay triggered for case ${caseNumber}, channelMessageId=${msg.channelMessageId}, ` +
+          `accountId=${msg.sourceId}, recipientChannelId=${recipientChannelId}`
       );
-      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.channelMessageId, msg.sourceId)
+      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.channelMessageId, msg.sourceId, recipientChannelId)
         .then((result) => {
           recordEvent({
             at: new Date().toISOString(),
