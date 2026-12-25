@@ -143,7 +143,7 @@ async function refreshAccessToken() {
 
 // Reply to an existing case by case number (bot-to-agent handover step).
 // Uses v2 publishing per Sprinklr's documented fallback for live chat/WhatsApp.
-async function replyOnCase(caseNumber, message, inReplyToMessageId) {
+async function replyOnCase(caseNumber, message, inReplyToMessageId, accountId) {
   if (!SPRINKLR_BASE_URL || !SPRINKLR_API_KEY || !tokenStore.accessToken) {
     return { skipped: true, reason: 'Sprinklr API not configured (base URL / API key / access token missing)' };
   }
@@ -155,16 +155,19 @@ async function replyOnCase(caseNumber, message, inReplyToMessageId) {
         Key: SPRINKLR_API_KEY,
       },
       // Sprinklr's Message schema (seen first-hand in our own webhook payloads)
-      // nests text under content: { text, isRichText }. The endpoint previously
-      // said "Reply is not supported on the selected message" - it was auto-
-      // picking a message in the case to reply to (likely our own bot
-      // greeting) instead of the actual inbound customer message. Pointing it
-      // explicitly at that message's own id via inReplyToMessageId (the field
-      // name Sprinklr's v3 publish/message guide uses for the same purpose).
+      // nests text under content: { text, isRichText }. "Reply is not
+      // supported on the selected message" persisted even with the full
+      // composite messageId as inReplyToMessageId - the full message dump
+      // shows Sprinklr's *native* message id on the channel is actually
+      // channelMessageId (messageId is a derived/display id:
+      // ACCOUNT_<sourceId>_<time>_<channelType>_..._<channelMessageId>).
+      // Trying channelMessageId instead, plus accountId (sourceId from the
+      // payload), since the v3 publish/message guide wants both.
       body: {
         content: { text: message, isRichText: false },
         channelType: REPLY_CHANNEL_TYPE,
         ...(inReplyToMessageId ? { inReplyToMessageId } : {}),
+        ...(accountId ? { accountId } : {}),
       },
     });
 
@@ -277,18 +280,10 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     const isCustomerMessage = msg.brandPost === false;
     const caseNumber = msg.associatedCaseNumber;
     if (isCustomerMessage && caseNumber) {
-      console.log(`[webhook] relay triggered for case ${caseNumber}, inReplyTo=${msg.messageId}`);
-      // Full dump - inReplyToMessageId alone didn't fix the "Reply is not
-      // supported on the selected message" error, so print everything about
-      // the message (minus its text) to find the field(s) we're missing.
       console.log(
-        `[webhook] full msg: ${JSON.stringify({
-          ...msg,
-          content: undefined, // skip the actual message text
-          textEntities: undefined,
-        })}`
+        `[webhook] relay triggered for case ${caseNumber}, channelMessageId=${msg.channelMessageId}, accountId=${msg.sourceId}`
       );
-      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.messageId)
+      replyOnCase(caseNumber, BOT_REPLY_TEXT, msg.channelMessageId, msg.sourceId)
         .then((result) => {
           recordEvent({
             at: new Date().toISOString(),
