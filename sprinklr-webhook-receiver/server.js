@@ -176,6 +176,38 @@ async function replyOnCase(caseNumber, message, inReplyToMessageId, accountId) {
     const refreshed = await refreshAccessToken();
     if (refreshed) resp = await doCall();
   }
+
+  // v2 reply-on-case has now given the exact same "Reply is not supported on
+  // the selected message" error across three different body shapes
+  // (flat message / content.text / +inReplyToMessageId+accountId) - that
+  // byte-for-byte repeat suggests v2 isn't reading these fields for this
+  // channel at all. Falling back to the v3 publish/message endpoint, which
+  // Sprinklr's own guide documents with inReplyToMessageId + accountId +
+  // toProfile.channelType, as a second, independent attempt so we get a
+  // DIFFERENT data point rather than the same guess repeated.
+  const sameSelectedMessageError =
+    resp.status === 400 &&
+    resp.body &&
+    Array.isArray(resp.body.errors) &&
+    resp.body.errors.some((e) => /not supported on the selected message/i.test(e.message || ''));
+
+  if (sameSelectedMessageError && inReplyToMessageId && accountId) {
+    const v3Base = SPRINKLR_BASE_URL.replace('api2.sprinklr.com', 'api3.sprinklr.com');
+    const v3Resp = await httpRequestJson('POST', `${v3Base}/api/v3/publishing/message`, {
+      headers: {
+        Authorization: `Bearer ${tokenStore.accessToken}`,
+        Key: SPRINKLR_API_KEY,
+      },
+      body: {
+        accountId,
+        inReplyToMessageId,
+        toProfile: { channelType: REPLY_CHANNEL_TYPE },
+        content: { text: message, isRichText: false },
+      },
+    });
+    return { v2: resp, v3Fallback: v3Resp };
+  }
+
   return resp;
 }
 
