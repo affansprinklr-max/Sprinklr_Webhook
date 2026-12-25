@@ -64,6 +64,14 @@ const processedIds = new Set();
 // processedIds so it doesn't grow forever.
 const caseIdByNumber = new Map();
 
+// Maps caseNumber -> the last-seen "version" field from case.create/case.update
+// payloads. Sprinklr's Case Update API may silently no-op a PUT that omits the
+// current version (optimistic-concurrency token) even while still returning
+// 204 - this is untested/unconfirmed for this tenant (no worked PUT example
+// exists in the docs), but cheap to try since we already see version on every
+// webhook payload.
+const caseVersionByNumber = new Map();
+
 // Phrases that, when a CUSTOMER sends them, mean "I'm done" - used to
 // distinguish a customer-initiated closure from an agent closing the case
 // from the Care Console. Deliberately simple/substring-based; this is a test
@@ -265,20 +273,53 @@ async function closeCase(caseId, caseNumber, reason) {
   // (query param for retrieval + body field for the update itself).
   const url = `${v3Base}/api/v3/case?id=${encodeURIComponent(caseId)}`;
 
+  // The previous attempt (no version field) got a 204 from Sprinklr but the
+  // case's status pill in Care Console never actually flipped to "Closed" -
+  // confirmed by comparing against an agent-closed case side by side. Trying
+  // the current `version` (optimistic-concurrency token, visible on every
+  // case.create/case.update webhook payload) in case Sprinklr silently no-ops
+  // a status write submitted against a stale/missing version while still
+  // returning 204.
+  const knownVersion = caseVersionByNumber.get(String(caseNumber));
+  const body = {
+    id: caseId,
+    status: 'Closed',
+    ...(knownVersion !== undefined ? { version: knownVersion } : {}),
+  };
+
   const doCall = () =>
     httpRequestJson('PUT', url, {
       headers: {
         Authorization: `Bearer ${tokenStore.accessToken}`,
         Key: SPRINKLR_API_KEY,
       },
-      body: {
-        id: caseId,
-        status: 'Closed',
-      },
+      body,
     });
 
-  console.log(`[proof:customer_close_request] caseNumber=${caseNumber} caseId=${caseId} reason=${reason} url=${url} body=${JSON.stringify({ id: caseId, status: 'Closed' })}`);
+  console.log(`[proof:customer_close_request] caseNumber=${caseNumber} caseId=${caseId} reason=${reason} url=${url} body=${JSON.stringify(body)}`);
 
+  let resp = await doCall();
+  if (resp.status === 401) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) resp = await doCall();
+  }
+  return resp;
+}
+
+// Read-only: fetch the case straight from Sprinklr right now, so we can
+// verify the ACTUAL current status field without waiting on/guessing at
+// webhook payload shapes or Care Console UI refresh timing. Protected by
+// ADMIN_KEY like /logs.
+async function getCase(caseId) {
+  const v3Base = SPRINKLR_BASE_URL.replace('api2.sprinklr.com', 'api3.sprinklr.com');
+  const url = `${v3Base}/api/v3/case?id=${encodeURIComponent(caseId)}`;
+  const doCall = () =>
+    httpRequestJson('GET', url, {
+      headers: {
+        Authorization: `Bearer ${tokenStore.accessToken}`,
+        Key: SPRINKLR_API_KEY,
+      },
+    });
   let resp = await doCall();
   if (resp.status === 401) {
     const refreshed = await refreshAccessToken();
@@ -311,6 +352,27 @@ app.get('/sprinklr-status', (req, res) => {
     lastRefreshAt: tokenStore.lastRefreshAt,
     lastRefreshError: tokenStore.lastRefreshError,
   });
+});
+
+// Read-only verification helper: GET /debug/case/23771?key=<ADMIN_KEY>
+// Fetches the case fresh from Sprinklr right now and returns the raw JSON, so
+// the actual current `status` field can be confirmed directly rather than
+// inferred from webhook payload shape or Care Console UI refresh timing.
+app.get('/debug/case/:caseNumber', async (req, res) => {
+  if (ADMIN_KEY && req.query.key !== ADMIN_KEY) {
+    return res.status(401).send('Missing or wrong ?key=');
+  }
+  const caseNumber = req.params.caseNumber;
+  const caseId = caseIdByNumber.get(String(caseNumber));
+  if (!caseId) {
+    return res.status(404).json({ error: `No cached internal id for caseNumber=${caseNumber}. It needs to have appeared in a case.create/case.update webhook event since this process started.` });
+  }
+  try {
+    const result = await getCase(caseId);
+    res.json({ caseNumber, caseId, ...result });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // express.raw so we can verify the signature against the exact bytes Sprinklr sent.
@@ -395,12 +457,14 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
     } else if (payload.type === 'case.create') {
       console.log(`[proof:case.create] raw=${JSON.stringify(p).slice(0, 2000)}`);
       if (p.caseNumber && p.id) caseIdByNumber.set(String(p.caseNumber), p.id);
+      if (p.caseNumber && p.version !== undefined) caseVersionByNumber.set(String(p.caseNumber), p.version);
     } else if (payload.type === 'case.update') {
       // Dumping the full case.update payload (trimmed) so we can see exactly
       // which field carries status (Open/Closed/etc) once an agent closes a
       // case - we haven't captured this shape yet.
       console.log(`[proof:case.update] raw=${JSON.stringify(p).slice(0, 2000)}`);
       if (p.caseNumber && p.id) caseIdByNumber.set(String(p.caseNumber), p.id);
+      if (p.caseNumber && p.version !== undefined) caseVersionByNumber.set(String(p.caseNumber), p.version);
     }
   }
 
